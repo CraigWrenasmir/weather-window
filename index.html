@@ -214,6 +214,12 @@
   .chip-caret { width: 12px; height: 12px; flex: none; color: var(--text-dim); transition: transform 0.2s; }
   .ui.open .chip-caret { transform: rotate(180deg); }
   .ui-more { display: none; flex-direction: column; gap: 10px; }
+  /* Typing on a short (phone, landscape) screen: keep just the search box,
+     pinned at the top, with results between it and the keyboard. */
+  body.searching #chip, body.searching #status, body.searching #hint { display: none !important; }
+  body.searching.typed #recent { display: none !important; }
+  body.searching .ui { top: 8px !important; }
+  body.searching .ui-more > .panel { padding: 8px 12px; }
   .ui.open .ui-more { display: flex; }
   .ui .panel:not(.chip) { width: min(320px, calc(100vw - 32px)); }
   .recent { display: none; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
@@ -6290,6 +6296,7 @@
       sugg.appendChild(div);
     }
     sugg.classList.toggle('open', results.length > 0);
+    fitSuggestions();
   }
 
   function showNoMatch() {
@@ -6299,6 +6306,7 @@
     div.textContent = 'no place found — try another spelling';
     sugg.appendChild(div);
     sugg.classList.add('open');
+    fitSuggestions();
   }
 
   let searchTimer = 0;
@@ -6340,6 +6348,38 @@
     if (e.key === 'Escape') setOpen(false);
   });
   locGo.addEventListener('click', submitSearch);
+
+  // Phone keyboards cover most of a landscape screen, so while typing there
+  // the panel shrinks to the search box at the top and the results list is
+  // sized to the space left above the keyboard.
+  const vv = window.visualViewport;
+  function fitSuggestions() {
+    if (!document.body.classList.contains('searching')) { sugg.style.maxHeight = ''; return; }
+    window.scrollTo(0, 0);
+    const h = vv ? vv.height : window.innerHeight;
+    const top = sugg.getBoundingClientRect().top;
+    sugg.style.maxHeight = Math.max(80, h - top - 10) + 'px';
+  }
+  let unsearchTimer = 0;
+  locInput.addEventListener('focus', () => {
+    clearTimeout(unsearchTimer);
+    if (window.innerHeight < 560) {
+      document.body.classList.add('searching');
+      setTimeout(fitSuggestions, 50); setTimeout(fitSuggestions, 400);
+    }
+  });
+  // Wait a moment before restoring, so a tap on a result still lands on it.
+  locInput.addEventListener('blur', () => {
+    unsearchTimer = setTimeout(() => {
+      document.body.classList.remove('searching', 'typed');
+      sugg.style.maxHeight = '';
+    }, 300);
+  });
+  locInput.addEventListener('input', () => {
+    document.body.classList.toggle('typed', locInput.value.trim().length > 0);
+    setTimeout(fitSuggestions, 0);
+  });
+  if (vv) vv.addEventListener('resize', fitSuggestions);
 
   // hide UI / fullscreen
   let hintExpired = false;
