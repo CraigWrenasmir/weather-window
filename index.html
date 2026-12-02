@@ -201,6 +201,35 @@
     display: none;
   }
   .loading.show { display: block; }
+
+  /* compact place chip: the window stays the main thing */
+  .chip {
+    display: inline-flex; align-items: center; gap: 10px;
+    align-self: flex-start; min-width: 0; max-width: calc(100vw - 120px);
+    padding: 9px 12px 9px 14px; color: var(--text); font: inherit; font-size: 13px;
+    cursor: pointer; text-align: left;
+  }
+  .chip-place { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .chip-wx { color: var(--accent); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .chip-caret { width: 12px; height: 12px; flex: none; color: var(--text-dim); transition: transform 0.2s; }
+  .ui.open .chip-caret { transform: rotate(180deg); }
+  .ui-more { display: none; flex-direction: column; gap: 10px; }
+  .ui.open .ui-more { display: flex; }
+  .ui .panel:not(.chip) { width: min(320px, calc(100vw - 32px)); }
+  .recent { display: none; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .recent.has { display: flex; }
+  .recent .label { width: 100%; margin: 0; }
+  .recent button {
+    background: rgba(255,220,170,0.08); border: 1px solid var(--panel-border); color: var(--text);
+    border-radius: 999px; padding: 5px 11px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .recent button:active { background: rgba(255,220,170,0.18); }
+  #sound-btn svg { display: block; width: 20px; height: 20px; }
+  #sound-btn[aria-pressed="true"] { color: var(--accent); }
+  @media (max-height: 500px) {
+    .ui-more { flex-direction: row; align-items: flex-start; }
+    .ui .panel:not(.chip) { width: min(300px, calc(50vw - 30px)); }
+  }
 </style>
 </head>
 <body>
@@ -212,13 +241,20 @@
   </div>
 
   <div class="ui" id="ui">
+    <button class="panel chip" id="chip" type="button" aria-expanded="false" aria-controls="ui-more">
+      <span class="chip-place" id="chip-place">—</span>
+      <span class="chip-wx" id="chip-wx"></span>
+      <svg class="chip-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <div class="ui-more" id="ui-more">
     <div class="panel">
       <div class="label">Window onto</div>
       <div class="search">
-        <input id="loc-input" type="text" placeholder="Newcastle, Reykjavík, Kyoto…" autocomplete="off">
+        <input id="loc-input" type="text" placeholder="Search a town or city" autocomplete="off" enterkeyhint="search">
         <button id="loc-go">Look</button>
       </div>
       <div class="suggestions" id="suggestions"></div>
+      <div class="recent" id="recent"></div>
     </div>
     <div class="panel status" id="status">
       <div class="location" id="loc-name">—</div>
@@ -228,14 +264,16 @@
       <div class="row"><span class="k">local time</span><span id="local-time">—</span></div>
       <div class="attrib">weather data by open-meteo.com</div>
     </div>
+    </div>
   </div>
 
   <div class="controls">
+    <button class="icon-btn" id="sound-btn" title="Weather sounds (S)" aria-pressed="false"></button>
     <button class="icon-btn" id="hide-ui" title="Hide interface (H)">◐</button>
     <button class="icon-btn" id="fullscreen-btn" title="Fullscreen (F)">⛶</button>
   </div>
 
-  <div class="hint" id="hint">H — hide UI &middot; F — fullscreen</div>
+  <div class="hint" id="hint">tap the place name to look somewhere else &middot; H hides the controls &middot; S for sound</div>
   <div class="loading" id="loading">looking up the sky…</div>
 
 <script>
@@ -5980,6 +6018,8 @@
       state.flashStrength = 0.5 + Math.random() * 0.4;
     }
 
+    if (t > (state.nextSunAt || 0)) { state.nextSunAt = t + 5000; updateSun(); }
+
     // periodic weather refresh (every 10 min)
     if (t > state.nextFetchAt) {
       state.nextFetchAt = t + 10 * 60 * 1000;
@@ -6006,11 +6046,18 @@
       state.isDay = cur.is_day;
       // compute sunPhase from local time + sunrise/sunset
       const tz = data.timezone;
-      const nowIso = cur.time; // "2026-05-19T15:00" in local tz
       const sunriseIso = data.daily.sunrise[0];
       const sunsetIso = data.daily.sunset[0];
-      state.sunPhase = computeSunPhase(nowIso, sunriseIso, sunsetIso);
       state.location.tz = tz;
+      state.sunriseMin = isoMins(sunriseIso);
+      state.sunsetMin = isoMins(sunsetIso);
+      // Polar day / polar night: the API gives no real sunrise or sunset
+      // (both come back as 00:00, or null), so trust its is_day flag instead.
+      state.polar = (!sunriseIso || !sunsetIso || state.sunriseMin === state.sunsetMin)
+        ? (cur.is_day ? 'day' : 'night') : null;
+      state.fetchLocalMin = isoMins(cur.time);
+      state.fetchPerf = performance.now();
+      updateSun();
       saveLocation(); // keep tz so a relaunch shows the right local time straight away
       applyWeatherCode(state.weatherCode);
       state.stale = false;
@@ -6029,16 +6076,43 @@
     }
   }
 
-  function computeSunPhase(nowIso, sunriseIso, sunsetIso) {
-    // all in local timezone, naive strings — parse manually
-    const toMins = (iso) => {
-      const t = iso.split('T')[1] || '12:00';
-      const [h, m] = t.split(':').map(Number);
-      return h * 60 + m;
-    };
-    const n = toMins(nowIso);
-    const sr = toMins(sunriseIso);
-    const ss = toMins(sunsetIso);
+  function isoMins(iso) {
+    if (!iso) return null;
+    const t = iso.split('T')[1] || '12:00';
+    const [h, m] = t.split(':').map(Number);
+    return h * 60 + m;
+  }
+
+  // Minutes since local midnight at the chosen place, from the device clock.
+  function localNowMins() {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: state.location.tz, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      }).formatToParts(new Date());
+      const g = (k) => Number((parts.find(x => x.type === k) || {}).value || 0);
+      return g('hour') * 60 + g('minute') + g('second') / 60;
+    } catch {
+      if (state.fetchLocalMin == null) return null;
+      return (state.fetchLocalMin + (performance.now() - state.fetchPerf) / 60000) % 1440;
+    }
+  }
+
+  // Keep the sun, sky and lit windows moving with the real clock between
+  // weather fetches (they used to jump every ten minutes).
+  function updateSun() {
+    if (state.polar) {
+      state.isDay = state.polar === 'day' ? 1 : 0;
+      state.sunPhase = state.polar === 'day' ? 0.5 : 0;
+      return;
+    }
+    if (state.sunriseMin == null || state.sunsetMin == null || !state.location.tz) return;
+    const n = localNowMins();
+    if (n == null) return;
+    state.sunPhase = computeSunPhase(n, state.sunriseMin, state.sunsetMin);
+    state.isDay = (n >= state.sunriseMin && n <= state.sunsetMin) ? 1 : 0;
+  }
+
+  function computeSunPhase(n, sr, ss) {
     // map sunrise → 0.25, sunset → 0.75, midnight → 0
     let phase;
     if (n >= sr && n <= ss) {
@@ -6111,6 +6185,56 @@
   $('temp-row').addEventListener('click', toggleUnits);
   $('wind-row').addEventListener('click', toggleUnits);
 
+  // ---------- compact chip / expanded panel ----------
+  const chip = $('chip');
+  const chipPlace = $('chip-place');
+  const chipWx = $('chip-wx');
+  function setOpen(v) {
+    ui.classList.toggle('open', v);
+    chip.setAttribute('aria-expanded', v ? 'true' : 'false');
+    if (!v) {
+      sugg.classList.remove('open');
+      if (document.activeElement === locInput) locInput.blur();
+    } else {
+      renderRecent();
+    }
+  }
+  chip.addEventListener('click', () => setOpen(!ui.classList.contains('open')));
+  // tap the window (anywhere outside the controls) to fold them away again
+  document.addEventListener('pointerdown', (e) => {
+    if (ui.classList.contains('open') && !ui.contains(e.target)) setOpen(false);
+  });
+
+  // ---------- recent places ----------
+  const RECENT_KEY = 'cozy-window-recent';
+  function loadRecent() {
+    try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]').filter(r => r && r.lat != null); } catch { return []; }
+  }
+  const samePlace = (a, b) => a && b && a.name === b.name && Math.abs(a.lat - b.lat) < 0.01 && Math.abs(a.lon - b.lon) < 0.01;
+  function rememberPlace(loc) {
+    const list = [loc, ...loadRecent().filter(r => !samePlace(r, loc))].slice(0, 6);
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch {}
+  }
+  function renderRecent() {
+    const box = $('recent');
+    const others = loadRecent().filter(r => !samePlace(r, state.location)).slice(0, 5);
+    box.innerHTML = '';
+    box.classList.toggle('has', others.length > 0);
+    if (!others.length) return;
+    const label = document.createElement('div');
+    label.className = 'label';
+    label.textContent = 'Recent';
+    box.appendChild(label);
+    for (const r of others) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = r.name;
+      b.title = [r.name, r.admin, r.country].filter(Boolean).join(', ');
+      b.addEventListener('click', () => chooseLocation(r));
+      box.appendChild(b);
+    }
+  }
+
   function updateStatusUI() {
     locName.textContent = `${state.location.name}${state.location.admin ? ', ' + state.location.admin : ''}${state.location.country ? ' · ' + state.location.country : ''}`;
     let desc = state.weatherDesc || '';
@@ -6123,6 +6247,10 @@
       tempEl.textContent = `${Math.round(state.temperatureC)}°C`;
       windEl.textContent = `${Math.round(state.windKph)} km/h`;
     }
+    chipPlace.textContent = state.location.name || '—';
+    chipWx.textContent = state.haveRealWeather
+      ? `${tempEl.textContent} · ${state.weatherDesc || ''}${state.stale ? ' · last known' : ''}`
+      : (state.stale ? 'offline' : '');
     try {
       const opts = { hour: '2-digit', minute: '2-digit', timeZone: state.location.tz };
       localTimeEl.textContent = new Date().toLocaleTimeString([], opts);
@@ -6134,8 +6262,13 @@
   setInterval(updateStatusUI, 30000);
 
   function chooseLocation(r) {
+    if (state.location && state.location.lat != null) rememberPlace(state.location);
     state.location = { name: r.name, country: r.country, country_code: r.country_code, admin: r.admin, lat: r.lat, lon: r.lon, population: r.population };
+    rememberPlace(state.location);
+    // forget the old place's sunrise/sunset until the new reading arrives
+    state.sunriseMin = state.sunsetMin = null; state.polar = null;
     saveLocation();
+    setOpen(false);
     locInput.value = '';
     locInput.blur();
     sugg.classList.remove('open');
@@ -6204,10 +6337,7 @@
 
   locInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') submitSearch();
-    if (e.key === 'Escape') {
-      sugg.classList.remove('open');
-      locInput.blur();
-    }
+    if (e.key === 'Escape') setOpen(false);
   });
   locGo.addEventListener('click', submitSearch);
 
@@ -6248,7 +6378,7 @@
   function armIdleTimer() {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (uiHidden || autoHidden || document.activeElement === locInput || sugg.classList.contains('open')) {
+      if (uiHidden || autoHidden || document.activeElement === locInput || sugg.classList.contains('open') || ui.classList.contains('open')) {
         armIdleTimer();
         return;
       }
@@ -6294,6 +6424,7 @@
         windKph: state.windKph,
         isDay: state.isDay,
         sunPhase: state.sunPhase,
+        sunriseMin: state.sunriseMin, sunsetMin: state.sunsetMin, polar: state.polar || null,
         tz: state.location.tz || '',
       }));
     } catch {}
@@ -6308,11 +6439,185 @@
       state.isDay = s.isDay;
       state.sunPhase = s.sunPhase;
       if (s.tz && !state.location.tz) state.location.tz = s.tz;
+      state.sunriseMin = s.sunriseMin ?? null; state.sunsetMin = s.sunsetMin ?? null; state.polar = s.polar || null;
+      updateSun();
       applyWeatherCode(s.code);
       state.haveRealWeather = true;
       return true;
     } catch { return false; }
   }
+
+
+  // ---------- weather sounds ----------
+  // All made live with Web Audio from filtered noise, so nothing is
+  // downloaded and the sound follows the real weather: rain on the glass,
+  // wind that gusts with the wind speed, thunder after lightning, waves when
+  // the view has sea in it, crickets on warm dry nights, and a quiet room tone.
+  const SOUND_KEY = 'cozy-window-sound';
+  const SPEAKER_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
+  const SPEAKER_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></svg>';
+  const sound = { want: false, ctx: null, nodes: null, lastFlash: 0, swell: 0, gust: 0, nextChirp: 0 };
+  try { sound.want = localStorage.getItem(SOUND_KEY) === 'on'; } catch {}
+  const soundBtn = $('sound-btn');
+
+  function noiseBuffer(ctx, kind) {
+    const len = ctx.sampleRate * 4;
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      if (kind === 'brown') { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; }
+      else d[i] = w;
+    }
+    return buf;
+  }
+  function loopSource(ctx, buf) {
+    const src = ctx.createBufferSource();
+    src.buffer = buf; src.loop = true;
+    src.loopStart = Math.random() * 2; // de-correlate layers that share a buffer
+    src.start(0, Math.random() * 3);
+    return src;
+  }
+  function makeFilter(ctx, type, freq, q) {
+    const f = ctx.createBiquadFilter();
+    f.type = type; f.frequency.value = freq; if (q != null) f.Q.value = q;
+    return f;
+  }
+  function chain(...n) { for (let i = 0; i < n.length - 1; i++) n[i].connect(n[i + 1]); return n[n.length - 1]; }
+
+  function buildSound() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    const ctx = new AC();
+    const white = noiseBuffer(ctx, 'white');
+    const brown = noiseBuffer(ctx, 'brown');
+    const master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
+    const g = () => { const x = ctx.createGain(); x.gain.value = 0; x.connect(master); return x; };
+    const n = { master };
+    // rain: broad hiss plus a brighter patter
+    n.rain = g();
+    chain(loopSource(ctx, white), makeFilter(ctx, 'highpass', 500), makeFilter(ctx, 'lowpass', 5500), n.rain);
+    n.patter = g();
+    chain(loopSource(ctx, white), makeFilter(ctx, 'bandpass', 2600, 0.8), n.patter);
+    // wind: brown noise through a wandering band-pass
+    n.wind = g();
+    n.windFilter = makeFilter(ctx, 'bandpass', 500, 1.2);
+    chain(loopSource(ctx, brown), n.windFilter, n.wind);
+    // waves: low rumble that swells and falls
+    n.waves = g();
+    chain(loopSource(ctx, brown), makeFilter(ctx, 'lowpass', 700), n.waves);
+    n.wash = g();
+    chain(loopSource(ctx, white), makeFilter(ctx, 'bandpass', 1400, 0.6), n.wash);
+    // room tone
+    n.room = g();
+    chain(loopSource(ctx, brown), makeFilter(ctx, 'lowpass', 160), n.room);
+    // crickets: a high tone gated into chirps
+    n.cricket = g();
+    const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 4300;
+    osc.connect(n.cricket); osc.start();
+    n.brown = brown;
+    sound.ctx = ctx; sound.nodes = n;
+    return true;
+  }
+
+  function seaInView() {
+    const sc = sceneOf();
+    const src = String((sc && sc.backdrop) || '');
+    return /ocean|wave|sea\b|harbour/i.test(src + ' ' + ((sc && sc.name) || ''));
+  }
+
+  function thunder(delay, strength) {
+    const { ctx, nodes } = sound;
+    const t0 = ctx.currentTime + delay;
+    const src = ctx.createBufferSource(); src.buffer = nodes.brown;
+    const lp = makeFilter(ctx, 'lowpass', 260);
+    const env = ctx.createGain(); env.gain.value = 0;
+    chain(src, lp, env, nodes.master);
+    const peak = 0.9 * strength;
+    env.gain.setValueAtTime(0, t0);
+    env.gain.linearRampToValueAtTime(peak, t0 + 0.08);
+    env.gain.setTargetAtTime(peak * 0.55, t0 + 0.3, 0.4);
+    env.gain.setTargetAtTime(0, t0 + 1.2, 0.9);
+    lp.frequency.setTargetAtTime(90, t0 + 0.2, 1.2);
+    src.start(t0, Math.random() * 2);
+    src.stop(t0 + 6);
+  }
+
+  function soundTick() {
+    if (!sound.ctx || sound.ctx.state !== 'running') return;
+    const { ctx, nodes } = sound;
+    const now = ctx.currentTime;
+    const set = (node, v, tc = 0.8) => node.gain.setTargetAtTime(v, now, tc);
+    const rain = Math.max(state.rainIntensity, state.hailIntensity * 0.8);
+    const snow = state.snowIntensity;
+    set(nodes.rain, rain * 0.30);
+    set(nodes.patter, rain * (0.08 + Math.random() * 0.05), 0.15);
+    // wind gusts: a slow random walk around the real wind speed
+    const windBase = clamp((state.windKph - 4) / 45);
+    sound.gust = clamp(sound.gust + (Math.random() - 0.5) * 0.25, -0.5, 0.6);
+    const wind = clamp(windBase * (1 + sound.gust)) * (snow > 0.2 ? 0.75 : 1);
+    set(nodes.wind, wind * 0.32, 1.2);
+    nodes.windFilter.frequency.setTargetAtTime(280 + wind * 700 + sound.gust * 200, now, 1.5);
+    // waves every ~8 seconds when the sea is in view
+    const sea = seaInView();
+    sound.swell += 0.25 / 8;
+    const s = (Math.sin(sound.swell * Math.PI * 2) + 1) / 2;
+    set(nodes.waves, sea ? (0.10 + s * 0.22) * (0.7 + windBase * 0.6) : 0, 0.9);
+    set(nodes.wash, sea ? Math.pow(s, 3) * 0.06 : 0, 0.6);
+    // room tone is always there, softly
+    set(nodes.room, 0.05);
+    // crickets on warm, dry, still nights
+    const crickets = !state.isDay && state.temperatureC > 15 && rain < 0.05 && snow === 0 && windBase < 0.5;
+    if (crickets && now > sound.nextChirp) {
+      const t = now + 0.02;
+      for (let i = 0; i < 3; i++) {
+        nodes.cricket.gain.setValueAtTime(0, t + i * 0.07);
+        nodes.cricket.gain.linearRampToValueAtTime(0.012, t + i * 0.07 + 0.015);
+        nodes.cricket.gain.linearRampToValueAtTime(0, t + i * 0.07 + 0.045);
+      }
+      sound.nextChirp = now + 0.6 + Math.random() * 0.9;
+    }
+    // thunder follows each lightning flash after a few seconds
+    if (state.flashUntil !== sound.lastFlash) {
+      sound.lastFlash = state.flashUntil;
+      thunder(0.6 + Math.random() * 3, state.flashStrength || 0.7);
+    }
+  }
+  setInterval(soundTick, 250);
+
+  function renderSoundBtn() {
+    soundBtn.innerHTML = sound.want ? SPEAKER_ON : SPEAKER_OFF;
+    soundBtn.setAttribute('aria-pressed', sound.want ? 'true' : 'false');
+    soundBtn.title = sound.want ? 'Turn weather sounds off (S)' : 'Turn weather sounds on (S)';
+  }
+  function startSound() {
+    if (!sound.ctx && !buildSound()) return;
+    sound.ctx.resume().then(() => {
+      sound.nodes.master.gain.setTargetAtTime(sound.want ? 1 : 0, sound.ctx.currentTime, 0.6);
+    }).catch(() => {});
+  }
+  function setSound(v) {
+    sound.want = v;
+    try { localStorage.setItem(SOUND_KEY, v ? 'on' : 'off'); } catch {}
+    renderSoundBtn();
+    if (v) startSound();
+    else if (sound.ctx) sound.nodes.master.gain.setTargetAtTime(0, sound.ctx.currentTime, 0.3);
+  }
+  soundBtn.addEventListener('click', (e) => { e.stopPropagation(); setSound(!sound.want); });
+  document.addEventListener('keydown', (e) => {
+    if (e.target === locInput) return;
+    if (e.key === 's' || e.key === 'S') setSound(!sound.want);
+  });
+  // Browsers only allow sound after a tap, so a saved "on" starts at the first touch.
+  document.addEventListener('pointerdown', () => { if (sound.want && (!sound.ctx || sound.ctx.state !== 'running')) startSound(); }, true);
+  document.addEventListener('visibilitychange', () => {
+    if (!sound.ctx) return;
+    if (document.hidden) sound.ctx.suspend().catch(() => {});
+    else if (sound.want) startSound();
+  });
+  renderSoundBtn();
+  if (sound.want) startSound();
 
   // ---------- boot ----------
   async function boot() {
